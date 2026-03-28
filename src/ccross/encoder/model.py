@@ -58,7 +58,7 @@ class ClueEncoder:
         ).to(self.device)
 
         # Oversample beams to compensate for length filtering dropping some
-        n_return = min(num_beams, max(num_beams, top_k * 3))
+        n_return = max(1, min(num_beams, top_k * 3))
 
         with torch.no_grad():
             outputs = self.model.generate(
