@@ -10,6 +10,9 @@ dependencies = [
     "puzpy>=0.6",
     "torch>=2.0",
     "numpy>=1.24",
+    "transformers>=4.35",
+    "sentencepiece>=0.1.99",
+    "accelerate>=0.24",
 ]
 
 [project.optional-dependencies]
