@@ -27,6 +27,7 @@ Alternative clue source (no unzip needed):
     wget "https://huggingface.co/datasets/albertxu/CrosswordQA/resolve/main/train.csv"
 """
 import argparse
+import shutil
 import sys
 import urllib.request
 import zipfile
@@ -77,19 +78,16 @@ def download_clues(output: Path) -> bool:
             return False
 
     print("[1/2] Extracting clues...")
-    extract_zip(zip_dest, output / "_xd_clues_tmp")
-    # The zip extracts to xd/clues.tsv inside the temp dir
-    extracted = output / "_xd_clues_tmp" / "xd" / "clues.tsv"
-    if not extracted.exists():
-        # Fallback: search for any .tsv in the extracted content
-        matches = list((output / "_xd_clues_tmp").rglob("*.tsv"))
-        if not matches:
-            print(f"[error] Could not find clues.tsv inside {zip_dest}", file=sys.stderr)
-            return False
-        extracted = matches[0]
-
-    extracted.rename(tsv_dest)
-    (output / "_xd_clues_tmp").rmdir() if (output / "_xd_clues_tmp").exists() else None
+    tmp_dir = output / "_xd_clues_tmp"
+    extract_zip(zip_dest, tmp_dir)
+    # Find the .tsv (xd-clues.tsv at root of zip, or xd/clues.tsv in older releases)
+    matches = list(tmp_dir.rglob("*.tsv"))
+    if not matches:
+        print(f"[error] No .tsv found after extracting {zip_dest}", file=sys.stderr)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
+    matches[0].rename(tsv_dest)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     zip_dest.unlink(missing_ok=True)
     print(f"[ok]  Clue-answer pairs saved to {tsv_dest}")
     print(f"      Columns: pubid, year, answer, clue  (tab-separated, ~7.6M rows)")
