@@ -15,6 +15,7 @@ def _load_and_filter(tsv_path: str) -> list[dict]:
     - Answers shorter than 3 or longer than 21 characters
     - Rows with empty clues
     """
+    csv.field_size_limit(10_000_000)
     rows = []
     with open(tsv_path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f, delimiter="\t")

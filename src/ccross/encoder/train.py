@@ -1,15 +1,42 @@
 # src/ccross/encoder/train.py
+import json
 import os
 import random
 from pathlib import Path
 
 import torch
 from torch.optim import AdamW
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from transformers import AutoTokenizer, get_linear_schedule_with_warmup
 
 from ccross.encoder.dataset import ClueDataset, load_splits
 from ccross.encoder.model import ClueEncoder
+
+_TRAIN_STATE_FILE = "train_state.json"
+
+
+def _save_train_state(
+    ckpt_path: str,
+    global_step: int,
+    epoch: int,
+    steps_per_epoch: int,
+    optimizer: AdamW,
+    scheduler,
+) -> None:
+    state = {
+        "global_step": global_step,
+        "epoch": epoch,
+        "steps_per_epoch": steps_per_epoch,
+    }
+    with open(os.path.join(ckpt_path, _TRAIN_STATE_FILE), "w") as f:
+        json.dump(state, f)
+    torch.save(optimizer.state_dict(), os.path.join(ckpt_path, "optimizer.pt"))
+    torch.save(scheduler.state_dict(), os.path.join(ckpt_path, "scheduler.pt"))
+
+
+def _load_train_state(ckpt_path: str) -> dict:
+    with open(os.path.join(ckpt_path, _TRAIN_STATE_FILE)) as f:
+        return json.load(f)
 
 
 def train(
@@ -21,51 +48,99 @@ def train(
     lr: float = 3e-4,
     warmup_steps: int = 1000,
     save_every: int = 5000,
+    resume_from: str | None = None,
     device: str | None = None,
 ) -> None:
     """Fine-tune T5 on crossword clue-answer pairs.
 
     Saves checkpoints to output_dir/step-{N}/ and final model to output_dir/final/.
+    Pass resume_from=<checkpoint_dir> to continue from a saved checkpoint.
 
     Args:
         tsv_path: Path to xd-clues.tsv.
         output_dir: Directory to save checkpoints and final model.
-        model_name: HuggingFace model name to fine-tune (default: t5-small).
-        epochs: Number of training epochs.
+        model_name: HuggingFace model name or checkpoint path to fine-tune.
+        epochs: Total number of training epochs (including already-completed ones).
         batch_size: Per-device batch size.
         lr: Peak learning rate for AdamW.
         warmup_steps: Linear warmup steps before peak LR.
         save_every: Save a checkpoint every N global steps.
-        device: 'cuda', 'cpu', or None (auto-detect).
+        resume_from: Path to a checkpoint directory to resume from.
+        device: 'cuda', 'mps', 'cpu', or None (auto-detect).
     """
     if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    print(f"Device: {device}")
+    print(f"Device: {device}", flush=True)
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     train_rows, val_rows, _ = load_splits(tsv_path)
-    print(f"Split sizes — train: {len(train_rows):,}  val: {len(val_rows):,}")
+    print(f"Split sizes — train: {len(train_rows):,}  val: {len(val_rows):,}", flush=True)
 
     train_ds = ClueDataset(train_rows, tokenizer)
     val_ds = ClueDataset(val_rows, tokenizer)
 
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=(device == "cuda")
+        train_ds, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=(device == "cuda")
     )
-    val_loader = DataLoader(val_ds, batch_size=batch_size, num_workers=2)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, num_workers=0)
 
-    encoder = ClueEncoder(model_name, device=device)
+    # Determine starting state
+    start_epoch = 0
+    global_step = 0
+
+    model_source = resume_from if resume_from else model_name
+    encoder = ClueEncoder(model_source, device=device)
     optimizer = AdamW(encoder.model.parameters(), lr=lr)
 
     total_steps = len(train_loader) * epochs
     scheduler = get_linear_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
-    global_step = 0
-    for epoch in range(epochs):
+    if resume_from:
+        state_file = os.path.join(resume_from, _TRAIN_STATE_FILE)
+        if not os.path.exists(state_file):
+            print(
+                f"[warning] No train_state.json in {resume_from}; starting optimizer/scheduler fresh.",
+                flush=True,
+            )
+        else:
+            state = _load_train_state(resume_from)
+            global_step = state["global_step"]
+            start_epoch = state["epoch"]
+            optimizer.load_state_dict(
+                torch.load(os.path.join(resume_from, "optimizer.pt"), map_location=device)
+            )
+            scheduler.load_state_dict(
+                torch.load(os.path.join(resume_from, "scheduler.pt"), map_location=device)
+            )
+            steps_in_epoch = state["steps_per_epoch"]
+            steps_done_in_epoch = global_step - start_epoch * steps_in_epoch
+            print(
+                f"Resuming from step {global_step} (epoch {start_epoch + 1}, "
+                f"{steps_done_in_epoch} steps into epoch).",
+                flush=True,
+            )
+
+    for epoch in range(start_epoch, epochs):
         encoder.model.train()
-        for batch in train_loader:
+
+        # When resuming mid-epoch, skip already-processed batches
+        steps_in_epoch = len(train_loader)
+        steps_done_in_epoch = global_step - epoch * steps_in_epoch
+        skip_batches = max(0, steps_done_in_epoch) if epoch == start_epoch and resume_from else 0
+        if skip_batches:
+            print(f"Skipping {skip_batches} batches already processed in epoch {epoch + 1}.", flush=True)
+
+        for batch_idx, batch in enumerate(train_loader):
+            if batch_idx < skip_batches:
+                continue
+
             batch = {k: v.to(device) for k, v in batch.items()}
             loss = encoder.model(**batch).loss
             loss.backward()
@@ -76,19 +151,20 @@ def train(
             global_step += 1
 
             if global_step % 100 == 0:
-                print(f"step {global_step:>6}  loss {loss.item():.4f}")
+                print(f"step {global_step:>6}  loss {loss.item():.4f}", flush=True)
 
             if global_step % save_every == 0:
                 ckpt_path = os.path.join(output_dir, f"step-{global_step}")
                 encoder.save(ckpt_path)
-                print(f"Checkpoint saved to {ckpt_path}")
+                _save_train_state(ckpt_path, global_step, epoch, steps_in_epoch, optimizer, scheduler)
+                print(f"Checkpoint saved to {ckpt_path}", flush=True)
 
         val_loss = _eval_loss(encoder, val_loader, device)
-        print(f"Epoch {epoch + 1}/{epochs}  val_loss {val_loss:.4f}")
+        print(f"Epoch {epoch + 1}/{epochs}  val_loss {val_loss:.4f}", flush=True)
 
     final_path = os.path.join(output_dir, "final")
     encoder.save(final_path)
-    print(f"Training complete. Final model at {final_path}/")
+    print(f"Training complete. Final model at {final_path}/", flush=True)
 
 
 def _eval_loss(encoder: ClueEncoder, loader: DataLoader, device: str) -> float:

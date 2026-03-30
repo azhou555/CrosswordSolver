@@ -44,6 +44,8 @@ def main() -> int:
     parser.add_argument("--warmup-steps", type=int, default=1000)
     parser.add_argument("--save-every", type=int, default=5000,
                         help="Save checkpoint every N steps (default: 5000)")
+    parser.add_argument("--resume", default=None,
+                        help="Resume training from a checkpoint directory (e.g. checkpoints/encoder/step-40000)")
     parser.add_argument("--eval", action="store_true",
                         help="Evaluate a checkpoint instead of training")
     parser.add_argument("--checkpoint", default=None,
@@ -85,7 +87,12 @@ def main() -> int:
 
     # Training
     import torch
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif torch.backends.mps.is_available():
+        device = "mps"
+    else:
+        device = "cpu"
     print(f"Device: {device}")
 
     from ccross.encoder.train import train
@@ -98,6 +105,7 @@ def main() -> int:
         lr=args.lr,
         warmup_steps=args.warmup_steps,
         save_every=args.save_every,
+        resume_from=args.resume,
         device=device,
     )
     return 0
